@@ -196,6 +196,9 @@ task wpslingxi_daily.py
 
 工作流：`.github/workflows/wpslingxi.yml`；测试工作流：`.github/workflows/test.yml`。
 
+> [!NOTE]
+> 两个 workflow 目前均为 `disabled_manually`（已停用）：账号凭据放 GitHub Secrets 有泄露风险，推荐在自己的青龙里跑。
+
 | 事件 | 行为 |
 | :--- | :--- |
 | `schedule` | 每天执行离线测试和签到。 |
