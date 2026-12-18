@@ -1,2 +1,3 @@
 requests>=2.25.0
 PyCookieCloud==1.0.4
+websocket-client>=1.6.0

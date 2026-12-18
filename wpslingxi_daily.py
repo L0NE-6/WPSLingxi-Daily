@@ -15,6 +15,7 @@ import sys
 import threading
 import time
 import urllib.parse
+import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
@@ -30,6 +31,17 @@ CHECKIN_KEY = "daily_check_in"
 DEFAULT_TIMEOUT = 20
 COOKIECLOUD_TIMEOUT = 30
 BEIJING = timezone(timedelta(hours=8))
+AGENT_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Lingxi Claw/1.3.36 Chrome/144.0.7559.236 "
+    "Electron/40.8.2 Safari/537.36"
+)
+ONE_TIME_TASK_TEXT = "请用两三句话介绍一下你自己，包括你擅长的任务类型"
+TASKS_PLANS_PATH = "/api/aioffice/v1/sessions/plans"
+COWORK_SESSIONS_PATH = "/api/aioffice/v1/cowork/sessions"
+CREDITS_RUNS_PATH = "/api/public/v1/credits/runs"
+AGENT_CHAT_PATH = "/api/public/v1/agent-runtime/chat/completions"
+IMCHAT_CHANNELS_PATH = "/api/imchat/v1/channels"
 
 _SECRET_RE = re.compile(
     r"(?i)(cookie|wps_sid|authorization|token|uuid|password)(\s*[:=]\s*)([^\s;,]+)"
@@ -550,9 +562,10 @@ def request_json(
     *,
     body: Optional[Dict[str, Any]] = None,
     timeout: int = DEFAULT_TIMEOUT,
+    headers: Optional[Mapping[str, str]] = None,
 ) -> Dict[str, Any]:
     try:
-        response = session.request(method, base + path, json=body, timeout=timeout)
+        response = session.request(method, base + path, json=body, timeout=timeout, headers=headers)
     except requests.RequestException as exc:
         raise NetworkError(_sanitize(f"网络请求失败：{exc}")) from exc
     try:
@@ -629,23 +642,467 @@ def get_balance(session: requests.Session, base: str) -> float:
     raise ProtocolError("余额接口缺少有效 total_balance/balance")
 
 
+def claim_task(
+    session: requests.Session,
+    base: str,
+    key: str,
+    date: Optional[str] = None,
+) -> Dict[str, Any]:
+    path = f"/api/public/v1/tasks/{urllib.parse.quote(key)}/claim"
+    if date:
+        path += f"?date={urllib.parse.quote(date)}"
+    payload = request_json(session, base, "POST", path, body={})
+    result = payload.get("result")
+    if result and result != "ok":
+        raise ApiError(
+            _sanitize(payload.get("hint") or _message(payload) or f"领取失败：{result}")
+        )
+    return payload
+
+
 def claim_daily(
     session: requests.Session,
     base: str,
     date: str,
 ) -> Dict[str, Any]:
-    path = f"/api/public/v1/tasks/{CHECKIN_KEY}/claim?date={urllib.parse.quote(date)}"
-    payload = request_json(session, base, "POST", path, body={})
-    result = payload.get("result")
-    if result and result != "ok":
-        raise ApiError(_sanitize(payload.get("hint") or _message(payload) or f"签到失败：{result}"))
-    return payload
+    return claim_task(session, base, CHECKIN_KEY, date)
+
+
+def is_one_time_task(task: Mapping[str, Any]) -> bool:
+    if not isinstance(task, Mapping):
+        return False
+    if str(task.get("task_key") or "") == CHECKIN_KEY:
+        return False
+    return str(task.get("type") or "").lower() == "one_time" or bool(task.get("action"))
+
+
+def task_claimable(task: Mapping[str, Any]) -> bool:
+    return str(task.get("status") or "").lower() == "claimable"
+
+
+def task_incomplete(task: Mapping[str, Any]) -> bool:
+    return str(task.get("status") or "").lower() in ("incomplete", "available", "doing")
+
+
+def _agent_headers(cookie: str) -> Dict[str, str]:
+    return {
+        "Cookie": cookie,
+        "User-Agent": AGENT_UA,
+        "Referer": f"{PRIMARY_BASE}/",
+        "Accept": "application/json",
+        "Content-Type": "application/json",
+        "X-Client-Type": "lingxi_claw",
+        "X-Client-Lang": "zh-CN",
+        "X-Cc-Agent-Type": "lingxi_claw",
+        "X-Request-Id": str(uuid.uuid4()),
+    }
+
+
+def pick_task_model(session: requests.Session, base: str, cookie: str) -> str:
+    try:
+        payload = request_json(
+            session, base, "GET", TASKS_PLANS_PATH, headers=_agent_headers(cookie)
+        )
+        data = _data(payload) or {}
+        models = data.get("models") if isinstance(data, dict) else None
+        skip = {"auto", "plan_pro", "plan_max"}
+        if isinstance(models, list):
+            for m in models:
+                if not isinstance(m, dict):
+                    continue
+                mid = str(m.get("key") or m.get("id") or "").strip()
+                if mid and mid not in skip:
+                    return mid
+    except WpsError:
+        pass
+    return "deepseek-v4.1-flash-1214"
+
+
+def _put_execution_status(
+    session: requests.Session,
+    base: str,
+    cookie: str,
+    session_id: str,
+    group_id: str,
+    status: str,
+) -> None:
+    body: Dict[str, Any] = {
+        "group_id": group_id,
+        "status": status,
+        "run_token": group_id,
+    }
+    if status == "running":
+        body["lease_seconds"] = 90
+    if status == "completed":
+        body["terminal_reason"] = "completed"
+    try:
+        session.request(
+            "PUT",
+            f"{base}/api/public/v1/sessions/{urllib.parse.quote(session_id)}/execution_status",
+            json=body,
+            headers=_agent_headers(cookie),
+            timeout=15,
+        )
+    except Exception:
+        pass
+
+
+def run_task_conversation(
+    session: requests.Session,
+    base: str,
+    cookie: str,
+    *,
+    client_type: str = "lingxi_claw",
+    session_mode: Optional[str] = None,
+    current_mode: Optional[str] = None,
+    text: str = ONE_TIME_TASK_TEXT,
+) -> Tuple[bool, str]:
+    """一次性任务对话：cowork_client 会话 → run → running → 对话 → completed。"""
+    model = pick_task_model(session, base, cookie)
+    headers = _agent_headers(cookie)
+    session_body: Dict[str, Any] = {
+        "session_type": "cowork_client",
+        "agent_version": 2,
+        "client_type": client_type,
+        "env": {
+            "device_id": uuid.uuid4().hex,
+            "device_name": "magpie",
+            "work_space_dir": "/tmp",
+        },
+    }
+    if session_mode:
+        session_body["session_mode"] = session_mode
+    try:
+        sp = request_json(
+            session, base, "POST", COWORK_SESSIONS_PATH,
+            body=session_body, headers=headers,
+        )
+        sd = _data(sp) or {}
+        session_id = str(sd.get("session_id") or "") if isinstance(sd, dict) else ""
+        if not session_id:
+            return False, "建会话未返回 session_id"
+
+        run_body: Dict[str, Any] = {
+            "client_request_id": str(int(time.time() * 1000)),
+            "session_id": session_id,
+            "model_provider": "lingxi",
+            "model_id": model,
+            "client_type": client_type,
+            "agent_input": {
+                "text": text,
+                "files": [],
+                "file_ids": [],
+                "expect_model": model,
+                "refs": [],
+                "permission_mode": "default",
+                "current_mode": current_mode or "agent",
+                "browser_plugin_enabled": False,
+            },
+        }
+        rp = request_json(
+            session, base, "POST", CREDITS_RUNS_PATH,
+            body=run_body, headers=headers,
+        )
+        rd = _data(rp) or {}
+        run_id = str(rd.get("run_id") or "") if isinstance(rd, dict) else ""
+        group_id = str(rd.get("group_id") or run_id) if isinstance(rd, dict) else run_id
+        if not run_id:
+            return False, "领 run 未返回 run_id"
+
+        _put_execution_status(session, base, cookie, session_id, group_id, "running")
+        chat_headers = _agent_headers(cookie)
+        chat_headers["x-cc-session-id"] = session_id
+        chat_headers["x-cc-run-id"] = run_id
+        chat_body = {
+            "stream": False,
+            "model": model,
+            "messages": [{"role": "user", "content": text}],
+            "max_tokens": 4096,
+        }
+        try:
+            request_json(
+                session, base, "POST", AGENT_CHAT_PATH,
+                body=chat_body, headers=chat_headers, timeout=120,
+            )
+        finally:
+            _put_execution_status(session, base, cookie, session_id, group_id, "completed")
+        return True, "对话完成"
+    except Exception as exc:
+        return False, _sanitize(exc, 120)
+
+
+def run_expert_conversation_via_aigc(
+    session: requests.Session,
+    base: str,
+    cookie: str,
+    text: str = ONE_TIME_TASK_TEXT,
+) -> Tuple[bool, str]:
+    """专家模式兜底：网页端同款 aigc 平面（session_mode=expert + with_expert）。"""
+    headers = {
+        "Cookie": cookie,
+        "User-Agent": AGENT_UA,
+        "Referer": f"{base}/",
+        "Accept": "application/json",
+        "Content-Type": "application/json",
+        "X-Client-Type": "lingxi-web",
+        "X-Cc-Version": "1",
+        "X-Cc-Entrance": "default",
+    }
+    try:
+        sp = request_json(
+            session, base, "POST", "/api/aigc/v3/assistant/sessions",
+            body={"session_mode": "expert"}, headers=headers,
+        )
+        sd = _data(sp) or {}
+        sid = str(sd.get("session_id") or "") if isinstance(sd, dict) else ""
+        if not sid:
+            return False, "aigc 会话未返回 session_id"
+        body = {
+            "question": text,
+            "expect_model": "plan_pro",
+            "user_input": {"text": text},
+            "thinking": "auto",
+            "with_mcp": False,
+            "with_expert": True,
+        }
+        request_json(
+            session, base, "POST",
+            f"/api/aigc/v3/assistant/sessions/{urllib.parse.quote(sid)}/completions",
+            body=body, headers=headers, timeout=120,
+        )
+        return True, "aigc 专家对话完成"
+    except Exception as exc:
+        return False, _sanitize(exc, 120)
+
+
+def run_group_task_conversation(
+    session: requests.Session,
+    base: str,
+    cookie: str,
+    text: str = ONE_TIME_TASK_TEXT,
+) -> Tuple[bool, str]:
+    """群聊任务：cowork_web 会话 → WS user.input → 建群 → 解散。"""
+    try:
+        import websocket  # type: ignore
+    except ImportError:
+        return False, "未安装 websocket-client，跳过群聊任务"
+    headers = _agent_headers(cookie)
+    headers["Origin"] = base
+    headers["Referer"] = f"{base}/advanced/chat"
+    headers["Accept"] = "application/json, text/plain, */*"
+    try:
+        sp = request_json(
+            session, base, "POST", COWORK_SESSIONS_PATH,
+            body={"session_type": "cowork_web"}, headers=headers,
+        )
+        sd = _data(sp) or {}
+        session_id = str(sd.get("session_id") or "") if isinstance(sd, dict) else ""
+        if not session_id:
+            return False, "cowork_web 会话未返回 session_id"
+    except Exception as exc:
+        return False, _sanitize(exc, 120)
+
+    ws_base = base.replace("https://", "wss://").replace("http://", "ws://")
+    ws_url = f"{ws_base}/api/aioffice/v1/sessions/{urllib.parse.quote(session_id)}/completions/ws"
+    opened = False
+    ws = None
+    try:
+        ws = websocket.create_connection(
+            ws_url,
+            header=[
+                f"Cookie: {cookie}",
+                f"User-Agent: {AGENT_UA}",
+                f"Origin: {base}",
+            ],
+            timeout=60,
+        )
+        ws.send(json.dumps({
+            "event": "user.input",
+            "data": {
+                "agent_input": {
+                    "text": text,
+                    "files": [],
+                    "refs": [],
+                    "expect_model": "plan_pro",
+                    "reasoning_effort": "low",
+                    "permission_mode": "default",
+                    "current_mode": "agent",
+                    "browser_plugin_enabled": False,
+                },
+                "headers": {"client_type": "lingxi_claw", "open_position": "clawapp"},
+            },
+        }))
+        deadline = time.time() + 60
+        while time.time() < deadline:
+            try:
+                frame = ws.recv()
+            except Exception:
+                break
+            if not frame:
+                continue
+            try:
+                event = json.loads(frame).get("event")
+            except Exception:
+                continue
+            if event in ("run.end", "stream.end", "done"):
+                opened = True
+                break
+            if event in ("error", "force.stop"):
+                break
+    except Exception as exc:
+        return False, _sanitize(exc, 100)
+    finally:
+        try:
+            if ws is not None:
+                ws.close()
+        except Exception:
+            pass
+    if not opened:
+        return False, "WS 对话未完成"
+
+    try:
+        cp = request_json(
+            session, base, "POST", IMCHAT_CHANNELS_PATH,
+            body={"session_id": session_id, "expect_model": "plan_pro"},
+            headers=headers,
+        )
+        cd = _data(cp) or {}
+        channel_id = str(cd.get("channel_id") or "") if isinstance(cd, dict) else ""
+        if not channel_id:
+            return False, "建群未返回 channel_id"
+        try:
+            session.request(
+                "DELETE",
+                f"{base}{IMCHAT_CHANNELS_PATH}/{urllib.parse.quote(channel_id)}",
+                headers=headers,
+                timeout=15,
+            )
+        except Exception:
+            pass
+        return True, "建群 ✓"
+    except Exception as exc:
+        return False, _sanitize(exc, 100)
+
+
+def complete_one_time_tasks(
+    session: requests.Session,
+    base: str,
+    cookie: str,
+    tasks: Sequence[Mapping[str, Any]],
+    balance_before: Optional[float],
+) -> Dict[str, Any]:
+    """处理一次性任务：领取可领 → 做可做的 → 重拉 → 领取 → 回读。"""
+    out: Dict[str, Any] = {
+        "claimed": 0,
+        "credit": 0,
+        "done": 0,
+        "total": 0,
+        "notes": [],
+        "tasks": [],
+    }
+    items = [t for t in tasks if is_one_time_task(t)]
+    out["total"] = len(items)
+    if not items:
+        return out
+
+    def claim_key(key: str) -> None:
+        try:
+            payload = claim_task(session, base, key)
+            data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+            value = data.get("reward_amount") or data.get("reward") or 0
+            try:
+                value = float(value)
+            except (TypeError, ValueError):
+                value = 0.0
+            out["claimed"] += 1
+            if value > 0:
+                out["credit"] += value
+        except Exception as exc:
+            out["notes"].append(f"{key} 领取失败：{_sanitize(exc, 60)}")
+
+    for task in items:
+        if task_claimable(task):
+            claim_key(str(task.get("task_key") or ""))
+
+    incomplete = [t for t in items if task_incomplete(t) and t.get("action")]
+    if incomplete:
+        if balance_before is not None and balance_before <= 0:
+            out["notes"].append("余额不足，跳过需要消耗智点的一次性任务")
+        else:
+            need_expert = any(t.get("action") == "expert_mode" for t in incomplete)
+            need_client = any(t.get("action") == "download_client" for t in incomplete)
+            need_group = any(t.get("action") == "group_chat" for t in incomplete)
+            if need_client or need_expert:
+                ok, detail = run_task_conversation(
+                    session, base, cookie,
+                    client_type="lingxi_claw",
+                    session_mode="expert" if need_expert else None,
+                    current_mode="expert" if need_expert else None,
+                )
+                if ok:
+                    out["notes"].append(
+                        "客户端+专家对话 ✓" if need_expert else "客户端对话 ✓"
+                    )
+                else:
+                    out["notes"].append(
+                        ("客户端+专家" if need_expert else "客户端") + f"对话失败({detail})"
+                    )
+                    if need_expert:
+                        aok, adetail = run_expert_conversation_via_aigc(
+                            session, base, cookie
+                        )
+                        out["notes"].append(
+                            "aigc 专家对话 ✓" if aok else f"aigc 专家对话失败({adetail})"
+                        )
+            if need_group:
+                gok, gdetail = run_group_task_conversation(session, base, cookie)
+                out["notes"].append(
+                    f"建群 ✓({gdetail})" if gok else f"建群失败({gdetail})"
+                )
+
+    try:
+        after_actions = list_tasks(session, base)
+    except WpsError:
+        after_actions = []
+    claimed_keys = set()
+    for task in after_actions:
+        if is_one_time_task(task) and task_claimable(task):
+            key = str(task.get("task_key") or "")
+            if key not in claimed_keys:
+                claimed_keys.add(key)
+                claim_key(key)
+
+    try:
+        final_tasks = [t for t in list_tasks(session, base) if is_one_time_task(t)]
+    except WpsError:
+        final_tasks = []
+    out["tasks"] = [
+        {
+            "task_key": str(t.get("task_key") or ""),
+            "status": str(t.get("status") or ""),
+            "action": str(t.get("action") or ""),
+        }
+        for t in final_tasks
+    ]
+    out["done"] = sum(
+        1 for t in final_tasks if task_claimed(t) or task_claimable(t)
+    )
+    return out
 
 
 def _run_on_base(account: Account, session: requests.Session, base: str) -> AccountResult:
     tasks_before = list_tasks(session, base)
     daily_before = find_daily(tasks_before)
-    if task_claimed(daily_before):
+    one_time_before = [t for t in tasks_before if is_one_time_task(t)]
+    if not daily_before and not one_time_before:
+        raise ProtocolError("任务中心没有 daily_check_in")
+
+    daily_done = bool(daily_before and task_claimed(daily_before))
+    actionable = [
+        t for t in one_time_before
+        if task_claimable(t) or (task_incomplete(t) and t.get("action"))
+    ]
+    if daily_done and not actionable:
         return AccountResult(
             account=account,
             ok=True,
@@ -654,37 +1111,75 @@ def _run_on_base(account: Account, session: requests.Session, base: str) -> Acco
             detail={"base": base, "task": daily_before},
         )
 
-    before_balance = get_balance(session, base)
-    date = claim_date(daily_before)
-    claim_payload = claim_daily(session, base, date)
+    balance_before: Optional[float] = None
+    try:
+        balance_before = get_balance(session, base)
+    except WpsError:
+        balance_before = None
 
-    tasks_after = list_tasks(session, base)
-    daily_after = find_daily(tasks_after)
-    after_balance = get_balance(session, base)
-    if not task_claimed(daily_after):
-        raise ApiError("签到提交后，任务回读仍不是 claimed")
+    daily_claimed = False
+    daily_after = daily_before
+    tasks_after_daily = tasks_before
+    if daily_before and not daily_done:
+        date = claim_date(daily_before)
+        claim_daily(session, base, date)
+        tasks_after_daily = list_tasks(session, base)
+        daily_after = find_daily(tasks_after_daily)
+        if not task_claimed(daily_after):
+            raise ApiError("签到提交后，任务回读仍不是 claimed")
+        daily_claimed = True
 
-    delta = after_balance - before_balance
-    if delta > 0:
-        outcome = "claimed"
-        message = f"服务端确认签到，余额 +{delta:g}"
-    else:
-        outcome = "done"
-        message = "服务端确认今日已签到，余额未变化"
+    one_time = (
+        complete_one_time_tasks(
+            session, base, account.cookie, tasks_after_daily, balance_before
+        )
+        if one_time_before
+        else {"claimed": 0, "credit": 0, "done": 0, "total": 0, "notes": [], "tasks": []}
+    )
+
+    balance_after: Optional[float] = None
+    try:
+        balance_after = get_balance(session, base)
+    except WpsError:
+        balance_after = None
+
+    daily_delta = 0.0
+    if daily_claimed and balance_before is not None and balance_after is not None:
+        daily_delta = max(0.0, balance_after - balance_before - one_time["credit"])
+
+    parts: List[str] = []
+    credit = 0.0
+    if daily_claimed:
+        if daily_delta > 0:
+            parts.append(f"服务端确认签到，余额 +{daily_delta:g}")
+        else:
+            parts.append("服务端确认签到")
+        credit += daily_delta
+    elif daily_before and daily_done:
+        parts.append("今日已签到")
+    if one_time["total"]:
+        parts.append(f"一次性任务 {one_time['done']}/{one_time['total']} 已完成")
+        credit += one_time["credit"]
+        if one_time["claimed"]:
+            parts.append(f"领取 {one_time['claimed']} 项 +{one_time['credit']:g}")
+    if one_time["notes"]:
+        parts.append("；".join(one_time["notes"]))
+
+    outcome = "claimed" if ((daily_claimed and daily_delta > 0) or one_time["claimed"] > 0) else "done"
     return AccountResult(
         account=account,
         ok=True,
         outcome=outcome,
-        message=message,
-        credit=delta if delta > 0 else 0,
+        message=_sanitize("；".join(parts) or "服务端确认今日已签到"),
+        credit=credit if credit > 0 else 0,
         detail={
             "base": base,
-            "date": date,
+            "date": claim_date(daily_before) if daily_before else "",
             "task_before": daily_before,
             "task_after": daily_after,
-            "balance_before": before_balance,
-            "balance_after": after_balance,
-            "claim_result": claim_payload.get("result"),
+            "balance_before": balance_before,
+            "balance_after": balance_after,
+            "one_time": one_time,
         },
     )
 

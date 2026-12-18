@@ -664,3 +664,154 @@ class WpsLingxiDailyTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class OneTimeTaskTests(unittest.TestCase):
+    def test_claimable_one_time_task_is_claimed(self):
+        tasks_before = [
+            task("claimed"),
+            {"task_key": "vip_365_bonus", "type": "one_time", "status": "claimable", "reward_amount": 2000},
+        ]
+        tasks_after = [
+            task("claimed"),
+            {"task_key": "vip_365_bonus", "type": "one_time", "status": "claimed", "reward_amount": 2000},
+        ]
+        session = FakeSession(
+            [
+                FakeResponse({"result": "ok", "data": {"tasks": tasks_before}}),
+                FakeResponse({"result": "ok", "data": {"total_balance": 100}}),
+                FakeResponse({"result": "ok", "data": {"reward_amount": 2000}}),
+                FakeResponse({"result": "ok", "data": {"tasks": tasks_after}}),
+                FakeResponse({"result": "ok", "data": {"tasks": tasks_after}}),
+                FakeResponse({"result": "ok", "data": {"total_balance": 2100}}),
+            ]
+        )
+        result = daily.run_account(account(), session=session)
+        self.assertTrue(result.ok)
+        self.assertEqual(result.outcome, "claimed")
+        self.assertEqual(result.credit, 2000)
+        self.assertTrue(any("vip_365_bonus/claim" in c["url"] for c in session.calls))
+
+    def test_incomplete_expert_and_client_tasks_run_conversation_then_claim(self):
+        state = {"chatted": False}
+
+        def tasks_payload():
+            status = "claimable" if state["chatted"] else "incomplete"
+            return [
+                task("claimed"),
+                {"task_key": "try_expert_mode", "type": "one_time", "action": "expert_mode", "status": status, "reward_amount": 200},
+                {"task_key": "use_lingxi_client", "type": "one_time", "action": "download_client", "status": status, "reward_amount": 800},
+            ]
+
+        session = FakeSession([])
+        calls = []
+
+        def request(method, url, **kwargs):
+            calls.append({"method": method, "url": url, "json": kwargs.get("json")})
+            if url.endswith("/api/public/v1/tasks"):
+                return FakeResponse({"result": "ok", "data": {"tasks": tasks_payload()}})
+            if url.endswith("/api/public/v1/credits/balance"):
+                return FakeResponse({"result": "ok", "data": {"total_balance": 100 if len(calls) < 5 else 1100}})
+            if url.endswith("/api/aioffice/v1/sessions/plans"):
+                return FakeResponse({"result": "ok", "data": {"models": [{"key": "deepseek-v4.1-flash-1214"}]}})
+            if url.endswith("/api/aioffice/v1/cowork/sessions"):
+                return FakeResponse({"result": "ok", "data": {"session_id": "s-1"}})
+            if url.endswith("/api/public/v1/credits/runs"):
+                return FakeResponse({"result": "ok", "data": {"run_id": "r-1", "group_id": "g-1"}})
+            if "/execution_status" in url:
+                return FakeResponse({"result": "ok", "data": {"accepted": True}})
+            if url.endswith("/api/public/v1/agent-runtime/chat/completions"):
+                state["chatted"] = True
+                return FakeResponse({"code": "Success", "choices": []})
+            if "/tasks/try_expert_mode/claim" in url:
+                return FakeResponse({"result": "ok", "data": {"reward_amount": 200}})
+            if "/tasks/use_lingxi_client/claim" in url:
+                return FakeResponse({"result": "ok", "data": {"reward_amount": 800}})
+            return FakeResponse({"result": "ok", "data": {}})
+
+        session.request = request
+        result = daily.run_account(account(), session=session)
+        self.assertTrue(result.ok)
+        self.assertEqual(result.outcome, "claimed")
+        self.assertEqual(result.credit, 1000)
+        self.assertEqual(sum(1 for c in calls if "/execution_status" in c["url"]), 2)
+        self.assertTrue(any("/tasks/try_expert_mode/claim" in c["url"] for c in calls))
+        self.assertTrue(any("/tasks/use_lingxi_client/claim" in c["url"] for c in calls))
+
+    def test_zero_balance_skips_costly_one_time_tasks(self):
+        session = FakeSession(
+            [
+                FakeResponse({"result": "ok", "data": {"tasks": [
+                    task("claimed"),
+                    {"task_key": "try_expert_mode", "type": "one_time", "action": "expert_mode", "status": "incomplete"},
+                ]}}),
+                FakeResponse({"result": "ok", "data": {"total_balance": 0}}),
+                FakeResponse({"result": "ok", "data": {"tasks": [
+                    task("claimed"),
+                    {"task_key": "try_expert_mode", "type": "one_time", "action": "expert_mode", "status": "incomplete"},
+                ]}}),
+                FakeResponse({"result": "ok", "data": {"tasks": [
+                    task("claimed"),
+                    {"task_key": "try_expert_mode", "type": "one_time", "action": "expert_mode", "status": "incomplete"},
+                ]}}),
+                FakeResponse({"result": "ok", "data": {"total_balance": 0}}),
+            ]
+        )
+        result = daily.run_account(account(), session=session)
+        self.assertTrue(result.ok)
+        self.assertEqual(result.outcome, "done")
+        self.assertIn("余额不足", result.message)
+        self.assertFalse(any("cowork/sessions" in c["url"] for c in session.calls))
+
+    def test_group_chat_task_uses_ws_and_channel(self):
+        class FakeWS:
+            def __init__(self):
+                self.sent = []
+                self.closed = False
+
+            def send(self, data):
+                self.sent.append(json.loads(data))
+
+            def recv(self):
+                return json.dumps({"event": "run.end"})
+
+            def close(self):
+                self.closed = True
+
+        fake_ws = FakeWS()
+        fake_module = mock.MagicMock()
+        fake_module.create_connection.return_value = fake_ws
+        state = {"ws_done": False}
+
+        def tasks_payload():
+            status = "claimable" if fake_ws.sent else "incomplete"
+            return [
+                task("claimed"),
+                {"task_key": "try_group_chat", "type": "one_time", "action": "group_chat", "status": status, "reward_amount": 400},
+            ]
+
+        session = FakeSession([])
+
+        def request(method, url, **kwargs):
+            if url.endswith("/api/public/v1/tasks"):
+                return FakeResponse({"result": "ok", "data": {"tasks": tasks_payload()}})
+            if url.endswith("/api/public/v1/credits/balance"):
+                return FakeResponse({"result": "ok", "data": {"total_balance": 100}})
+            if url.endswith("/api/aioffice/v1/cowork/sessions"):
+                return FakeResponse({"result": "ok", "data": {"session_id": "web-1"}})
+            if url.endswith("/api/imchat/v1/channels"):
+                return FakeResponse({"result": "ok", "data": {"channel_id": "ch-1"}})
+            if "/api/imchat/v1/channels/" in url and method == "DELETE":
+                return FakeResponse({"result": "ok", "data": {}})
+            if "/tasks/try_group_chat/claim" in url:
+                return FakeResponse({"result": "ok", "data": {"reward_amount": 400}})
+            return FakeResponse({"result": "ok", "data": {}})
+
+        session.request = request
+        with mock.patch.dict("sys.modules", {"websocket": fake_module}):
+            result = daily.run_account(account(), session=session)
+        self.assertTrue(result.ok)
+        self.assertEqual(result.outcome, "claimed")
+        self.assertEqual(result.credit, 400)
+        self.assertEqual(fake_ws.sent[0]["event"], "user.input")
+        self.assertTrue(fake_ws.closed)
