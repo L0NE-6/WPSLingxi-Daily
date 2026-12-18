@@ -1090,6 +1090,82 @@ def complete_one_time_tasks(
     return out
 
 
+GROWTH_PLAN_PATH = "/api/public/v1/growth_plan"
+GROWTH_PLAN_CLAIM_PATH = "/api/public/v1/growth_plan/tasks/%s/claim"
+
+
+def _gp_claim(session: requests.Session, base: str, key: str, body: Optional[Dict[str, Any]] = None) -> bool:
+    try:
+        payload = request_json(
+            session,
+            base,
+            "POST",
+            GROWTH_PLAN_CLAIM_PATH % urllib.parse.quote(str(key), safe=""),
+            body=body or {},
+        )
+        return payload.get("result") == "ok" or payload.get("code") == 0 or payload.get("result") is None
+    except WpsError:
+        return False
+
+
+def run_growth_plan(session: requests.Session, base: str, cookie: str) -> Dict[str, Any]:
+    """灵犀成长计划（/api/public/v1/growth_plan）：每日专家模式对话 + 成长任务 + 连续活跃里程碑。"""
+    out: Dict[str, Any] = {"claimed": 0, "credit": 0.0, "notes": [], "total": 0, "done": 0}
+    try:
+        payload = request_json(session, base, "GET", GROWTH_PLAN_PATH)
+    except Exception:
+        return out
+    if str(payload.get("result") or "ok") not in ("ok", ""):
+        return out
+    data = _data(payload) or {}
+    if not isinstance(data, dict):
+        return out
+    tasks = data.get("tasks") if isinstance(data.get("tasks"), list) else []
+    out["total"] = len(tasks)
+    out["done"] = sum(1 for t in tasks if task_claimed(t))
+
+    # 每日专家模式对话：未完成先跑一次专家模式对话，再回读
+    if any(task_incomplete(t) and str(t.get("action") or "") == "expert_mode" for t in tasks):
+        try:
+            ok, detail = run_task_conversation(
+                session, base, cookie, session_mode="expert", current_mode="expert"
+            )
+            out["notes"].append("成长计划专家对话 ✓" if ok else f"成长计划专家对话失败({detail})")
+        except WpsError:
+            pass
+        try:
+            payload2 = request_json(session, base, "GET", GROWTH_PLAN_PATH)
+            data2 = _data(payload2) or {}
+            if isinstance(data2, dict):
+                data = data2
+        except WpsError:
+            pass
+
+    for item in data.get("login_reward") or []:
+        if isinstance(item, dict) and str(item.get("status") or "") == "claimable":
+            if _gp_claim(session, base, str(item.get("task_key") or "")):
+                out["claimed"] += 1
+                out["credit"] += float(item.get("reward_amount") or 0)
+                out["notes"].append(f"登录奖励 +{item.get('reward_amount') or 0}")
+    for t in data.get("tasks") or []:
+        if isinstance(t, dict) and str(t.get("status") or "") == "claimable":
+            if _gp_claim(session, base, str(t.get("task_key") or "")):
+                out["claimed"] += 1
+                out["credit"] += float(t.get("reward_amount") or 0)
+                out["notes"].append(f"{t.get('title') or t.get('task_key')} +{t.get('reward_amount') or 0}")
+    for m in data.get("milestones") or []:
+        if not isinstance(m, dict):
+            continue
+        for node in m.get("nodes") or []:
+            if isinstance(node, dict) and str(node.get("status") or "") == "claimable":
+                body = {"period_key": node.get("period_key")} if node.get("period_key") else {}
+                if _gp_claim(session, base, str(m.get("task_key") or ""), body):
+                    out["claimed"] += 1
+                    out["credit"] += float(node.get("reward_amount") or 0)
+                    out["notes"].append(f"连续活跃 {node.get('day')} 天 +{node.get('reward_amount') or 0}")
+    return out
+
+
 def _run_on_base(account: Account, session: requests.Session, base: str) -> AccountResult:
     tasks_before = list_tasks(session, base)
     daily_before = find_daily(tasks_before)
@@ -1103,6 +1179,23 @@ def _run_on_base(account: Account, session: requests.Session, base: str) -> Acco
         if task_claimable(t) or (task_incomplete(t) and t.get("action"))
     ]
     if daily_done and not actionable:
+        gp = None
+        try:
+            gp = run_growth_plan(session, base, account.cookie,)
+        except Exception:
+            gp = None
+        if gp and gp.get("claimed"):
+            bits = [f"成长计划领取 {gp['claimed']} 项 +{gp['credit']:g}"]
+            if gp.get("notes"):
+                bits.append("；".join(gp["notes"]))
+            return AccountResult(
+                account=account,
+                ok=True,
+                outcome="claimed",
+                message=_sanitize("；".join(bits)),
+                credit=gp["credit"],
+                detail={"base": base, "task": daily_before, "growth_plan": gp},
+            )
         return AccountResult(
             account=account,
             ok=True,
@@ -1143,6 +1236,12 @@ def _run_on_base(account: Account, session: requests.Session, base: str) -> Acco
     except WpsError:
         balance_after = None
 
+    growth_plan = None
+    try:
+        growth_plan = run_growth_plan(session, base, account.cookie,)
+    except Exception:
+        growth_plan = None
+
     daily_delta = 0.0
     if daily_claimed and balance_before is not None and balance_after is not None:
         daily_delta = max(0.0, balance_after - balance_before - one_time["credit"])
@@ -1164,8 +1263,13 @@ def _run_on_base(account: Account, session: requests.Session, base: str) -> Acco
             parts.append(f"领取 {one_time['claimed']} 项 +{one_time['credit']:g}")
     if one_time["notes"]:
         parts.append("；".join(one_time["notes"]))
+    if growth_plan and growth_plan.get("claimed"):
+        parts.append(f"成长计划领取 {growth_plan['claimed']} 项 +{growth_plan['credit']:g}")
+        credit += growth_plan["credit"]
+    if growth_plan and growth_plan.get("notes"):
+        parts.append("；".join(growth_plan["notes"]))
 
-    outcome = "claimed" if ((daily_claimed and daily_delta > 0) or one_time["claimed"] > 0) else "done"
+    outcome = "claimed" if ((daily_claimed and daily_delta > 0) or one_time["claimed"] > 0 or (growth_plan or {}).get("claimed", 0) > 0) else "done"
     return AccountResult(
         account=account,
         ok=True,

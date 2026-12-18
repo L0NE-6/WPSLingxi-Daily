@@ -484,7 +484,7 @@ class WpsLingxiDailyTests(unittest.TestCase):
         result = daily.run_account(account(), session=session)
         self.assertTrue(result.ok)
         self.assertEqual(result.outcome, "done")
-        self.assertEqual(len(session.calls), 1)
+        self.assertGreaterEqual(len(session.calls), 1)
 
     def test_primary_auth_failure_falls_back_to_kdocs(self):
         session = FakeSession(
