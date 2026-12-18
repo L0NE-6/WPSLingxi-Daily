@@ -1,5 +1,10 @@
 # Changelog
 
+## v1.1.0 - 2026-12-18
+
+- Added 灵犀成长计划 `GET /api/public/v1/growth_plan`：`login_reward` / `tasks` claimable 领取、`daily_expert_mode` 专家模式对话、`milestones` 连续活跃里程碑（带 `period_key` 领取）。
+- 与 magpie `wps-lingxi` v1.2.0 对齐。
+
 ## v1.0.1 - 2026-11-26
 
 - Added optional CookieCloud account loading with `PyCookieCloud==1.0.4`.

@@ -22,7 +22,7 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import requests
 
-VERSION = "1.0.1"
+VERSION = "1.1.0"
 PRIMARY_BASE = "https://lingxi.wps.cn"
 FALLBACK_BASE = "https://lingxi.kdocs.cn"
 TASKS_PATH = "/api/public/v1/tasks"

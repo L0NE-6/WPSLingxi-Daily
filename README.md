@@ -6,7 +6,7 @@
 
 **WPS 灵犀每日签到 · CookieCloud 同步 · 双域回退 · 任务与余额双回读**
 
-> 当前版本：**v1.0.1**（2026-11-26） · 支持 CookieCloud 单账号与多账号配置，静态 Cookie 优先并按 `wps_sid` 去重
+> 当前版本：**v1.1.0**（2026-12-18） · 新增灵犀成长计划 growth_plan（每日专家模式对话 + 成长任务 + 连续活跃里程碑）
 
 [简体中文](README.md) · [English](docs/README.en.md) · [繁體中文](docs/README.zh-Hant.md) · [日本語](docs/README.ja.md) · [한국어](docs/README.ko.md) · [Português (BR)](docs/README.pt-BR.md)
 
@@ -333,7 +333,7 @@ WPSLingxi-Daily/
 
 ## 📦 版本与发布
 
-- 当前清单版本：`v1.0.1`，日期 `2026-11-26`。
+- 当前清单版本：`v1.1.0`，日期 `2026-12-18`。
 - 脚本版本与 `wpslingxi_daily.py` 内的 `VERSION` 保持一致。
 - 更新记录见 [CHANGELOG.md](CHANGELOG.md)，下载入口见 [Releases](https://github.com/L0NE-6/WPSLingxi-Daily/releases)。
 - Release 徽标由 GitHub 实时生成；如果页面尚未创建对应 Release，以 `CHANGELOG.md` 和仓库提交为准。
