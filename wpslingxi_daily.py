@@ -22,7 +22,7 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import requests
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 PRIMARY_BASE = "https://lingxi.wps.cn"
 FALLBACK_BASE = "https://lingxi.kdocs.cn"
 TASKS_PATH = "/api/public/v1/tasks"
@@ -42,6 +42,10 @@ COWORK_SESSIONS_PATH = "/api/aioffice/v1/cowork/sessions"
 CREDITS_RUNS_PATH = "/api/public/v1/credits/runs"
 AGENT_CHAT_PATH = "/api/public/v1/agent-runtime/chat/completions"
 IMCHAT_CHANNELS_PATH = "/api/imchat/v1/channels"
+MONTHLY_PRIVILEGE_PATH = "/api/public/v1/privileges/monthly"
+MONTHLY_STATUS_PATH = MONTHLY_PRIVILEGE_PATH + "/status"
+MONTHLY_AUTO_CLAIM_PATH = MONTHLY_PRIVILEGE_PATH + "/auto_claim"
+MONTHLY_CLAIM_PATH = MONTHLY_PRIVILEGE_PATH + "/claim"
 
 _SECRET_RE = re.compile(
     r"(?i)(cookie|wps_sid|authorization|token|uuid|password)(\s*[:=]\s*)([^\s;,]+)"
@@ -1166,6 +1170,167 @@ def run_growth_plan(session: requests.Session, base: str, cookie: str) -> Dict[s
     return out
 
 
+
+def _float_or_zero(value: Any) -> float:
+    try:
+        number = float(value or 0)
+    except (TypeError, ValueError):
+        return 0.0
+    return number if number > 0 else 0.0
+
+
+def _monthly_headers() -> Dict[str, str]:
+    return {
+        "X-Client-Type": "wps-pc",
+        "X-Client-Channel": "lingxiapp",
+        "X-Biz-Type": "lingxi",
+        "X-Client-Product": "lingxi",
+        "X-Client-Language": "zh-CN",
+        "User-Agent": "Lingxi/1.3.41",
+    }
+
+
+def _monthly_post(
+    session: requests.Session,
+    base: str,
+    path: str,
+    body: Optional[Dict[str, Any]] = None,
+) -> Tuple[int, Dict[str, Any]]:
+    """POST 每月权益接口，返回 (status_code, payload)；网络/非 JSON 抛 WpsError。"""
+    try:
+        resp = session.request(
+            "POST",
+            base + path,
+            json=body if body is not None else {},
+            timeout=DEFAULT_TIMEOUT,
+            headers=_monthly_headers(),
+        )
+    except requests.RequestException as exc:
+        raise NetworkError(_sanitize("网络请求失败：%s" % exc)) from exc
+    try:
+        payload = resp.json()
+    except ValueError as exc:
+        raise ProtocolError("服务端返回非 JSON（HTTP %s）" % resp.status_code) from exc
+    if not isinstance(payload, dict):
+        raise ProtocolError("服务端响应不是对象")
+    return resp.status_code, payload
+
+
+def parse_monthly_captcha(raw: str) -> Optional[Dict[str, str]]:
+    """极验 getValidate() 四字段 JSON → /privileges/monthly/claim 的请求体。"""
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    try:
+        obj = json.loads(text)
+    except ValueError:
+        return None
+    if not isinstance(obj, dict):
+        return None
+    params: Dict[str, str] = {}
+    for field in ("lot_number", "captcha_output", "pass_token", "gen_time"):
+        value = obj.get(field)
+        if not isinstance(value, str) or not value:
+            return None
+        params[field] = value
+    return {
+        "captcha_type": "geetest",
+        "captcha_params": json.dumps(params, separators=(",", ":")),
+    }
+
+
+def run_monthly_privileges(session: requests.Session, base: str) -> Dict[str, Any]:
+    """体验版每月免费权益（每月 800 智点，独立于成长计划）。
+
+    POST /api/public/v1/privileges/monthly/status → status=auto_claim / manual_claim / granted…
+    auto_claim 时直接 POST /auto_claim；manual_claim 需极验滑块，可用
+    WPSLINGXI_MONTHLY_CAPTCHA 传入 getValidate() 四字段 JSON 代为提交。
+    非体验版账号返回 403 PermissionDenied：记为不适用，不影响签到结论。
+    """
+    out: Dict[str, Any] = {
+        "visible": False,
+        "status": "",
+        "reward": 0.0,
+        "granted": 0.0,
+        "claimed": 0,
+        "notes": [],
+    }
+    try:
+        code, payload = _monthly_post(session, base, MONTHLY_STATUS_PATH)
+    except WpsError as exc:
+        out["notes"].append("每月权益状态查询跳过：%s" % _sanitize(exc))
+        return out
+    result = str(payload.get("result") or "ok")
+    if code == 401:
+        raise AuthError(_sanitize(_message(payload) or "WPS 登录态已失效"))
+    if code == 403 and result == "PermissionDenied":
+        out["notes"].append("每月体验版权益不适用（无权限）")
+        return out
+    if code >= 400 or result not in ("ok", ""):
+        out["notes"].append(
+            "每月权益状态查询跳过：%s" % _sanitize(_message(payload) or ("HTTP %d" % code))
+        )
+        return out
+    data = _data(payload)
+    if not isinstance(data, dict):
+        return out
+    out["visible"] = True
+    out["status"] = str(data.get("status") or "")
+    out["reward"] = _float_or_zero(data.get("reward_amount"))
+    out["granted"] = _float_or_zero(data.get("granted_amount"))
+    status = out["status"].lower()
+    if status == "auto_claim":
+        try:
+            code2, payload2 = _monthly_post(session, base, MONTHLY_AUTO_CLAIM_PATH)
+            result2 = str(payload2.get("result") or "ok")
+            data2 = _data(payload2)
+            if code2 < 400 and result2 in ("ok", "") and isinstance(data2, dict):
+                out["status"] = str(data2.get("status") or out["status"])
+                out["granted"] = _float_or_zero(data2.get("granted_amount"))
+                if out["granted"] > 0:
+                    out["claimed"] = 1
+                    out["notes"].append("每月权益自动领取 +%g" % out["granted"])
+                else:
+                    out["notes"].append("每月权益自动领取未到账（status=%s）" % out["status"])
+            else:
+                out["notes"].append(
+                    "每月权益自动领取失败：%s"
+                    % _sanitize(_message(payload2) or ("HTTP %d" % code2))
+                )
+        except WpsError as exc:
+            out["notes"].append("每月权益自动领取失败：%s" % _sanitize(exc))
+    elif status == "manual_claim":
+        body = parse_monthly_captcha(_env("WPSLINGXI_MONTHLY_CAPTCHA"))
+        if body:
+            try:
+                code2, payload2 = _monthly_post(session, base, MONTHLY_CLAIM_PATH, body=body)
+                result2 = str(payload2.get("result") or "ok")
+                data2 = _data(payload2)
+                if (
+                    code2 < 400
+                    and result2 in ("ok", "")
+                    and isinstance(data2, dict)
+                    and _float_or_zero(data2.get("granted_amount")) > 0
+                ):
+                    out["status"] = str(data2.get("status") or out["status"])
+                    out["granted"] = _float_or_zero(data2.get("granted_amount"))
+                    out["claimed"] = 1
+                    out["notes"].append("每月权益领取 +%g" % out["granted"])
+                else:
+                    out["notes"].append(
+                        "每月权益领取失败：%s"
+                        % _sanitize(_message(payload2) or ("HTTP %d" % code2))
+                    )
+            except WpsError as exc:
+                out["notes"].append("每月权益领取失败：%s" % _sanitize(exc))
+        else:
+            out["notes"].append(
+                "每月体验版权益待领取（%g 智点）：需过极验滑块，可把 getValidate() 四字段 JSON 填到 WPSLINGXI_MONTHLY_CAPTCHA"
+                % out["reward"]
+            )
+    return out
+
+
 def _run_on_base(account: Account, session: requests.Session, base: str) -> AccountResult:
     tasks_before = list_tasks(session, base)
     daily_before = find_daily(tasks_before)
@@ -1184,24 +1349,35 @@ def _run_on_base(account: Account, session: requests.Session, base: str) -> Acco
             gp = run_growth_plan(session, base, account.cookie,)
         except Exception:
             gp = None
+        monthly = None
+        try:
+            monthly = run_monthly_privileges(session, base)
+        except Exception:
+            monthly = None
+        bits = []
+        credit = 0.0
         if gp and gp.get("claimed"):
-            bits = [f"成长计划领取 {gp['claimed']} 项 +{gp['credit']:g}"]
+            bits.append(f"成长计划领取 {gp['claimed']} 项 +{gp['credit']:g}")
+            credit += gp["credit"]
             if gp.get("notes"):
                 bits.append("；".join(gp["notes"]))
-            return AccountResult(
-                account=account,
-                ok=True,
-                outcome="claimed",
-                message=_sanitize("；".join(bits)),
-                credit=gp["credit"],
-                detail={"base": base, "task": daily_before, "growth_plan": gp},
-            )
+        if monthly and monthly.get("claimed"):
+            bits.append(f"每月权益领取 +{monthly['granted']:g}")
+            credit += monthly["granted"]
+        if monthly and monthly.get("notes"):
+            bits.append("；".join(monthly["notes"]))
         return AccountResult(
             account=account,
             ok=True,
-            outcome="done",
-            message="服务端确认今日已签到",
-            detail={"base": base, "task": daily_before},
+            outcome="claimed" if credit > 0 else "done",
+            message=_sanitize("；".join(bits) or "服务端确认今日已签到"),
+            credit=credit,
+            detail={
+                "base": base,
+                "task": daily_before,
+                "growth_plan": gp,
+                "monthly_privilege": monthly,
+            },
         )
 
     balance_before: Optional[float] = None
@@ -1242,6 +1418,12 @@ def _run_on_base(account: Account, session: requests.Session, base: str) -> Acco
     except Exception:
         growth_plan = None
 
+    monthly = None
+    try:
+        monthly = run_monthly_privileges(session, base)
+    except Exception:
+        monthly = None
+
     daily_delta = 0.0
     if daily_claimed and balance_before is not None and balance_after is not None:
         daily_delta = max(0.0, balance_after - balance_before - one_time["credit"])
@@ -1268,8 +1450,13 @@ def _run_on_base(account: Account, session: requests.Session, base: str) -> Acco
         credit += growth_plan["credit"]
     if growth_plan and growth_plan.get("notes"):
         parts.append("；".join(growth_plan["notes"]))
+    if monthly and monthly.get("claimed"):
+        parts.append(f"每月权益领取 +{monthly['granted']:g}")
+        credit += monthly["granted"]
+    if monthly and monthly.get("notes"):
+        parts.append("；".join(monthly["notes"]))
 
-    outcome = "claimed" if ((daily_claimed and daily_delta > 0) or one_time["claimed"] > 0 or (growth_plan or {}).get("claimed", 0) > 0) else "done"
+    outcome = "claimed" if ((daily_claimed and daily_delta > 0) or one_time["claimed"] > 0 or (growth_plan or {}).get("claimed", 0) > 0 or (monthly or {}).get("claimed", 0) > 0) else "done"
     return AccountResult(
         account=account,
         ok=True,
@@ -1284,6 +1471,7 @@ def _run_on_base(account: Account, session: requests.Session, base: str) -> Acco
             "balance_before": balance_before,
             "balance_after": balance_after,
             "one_time": one_time,
+            "monthly_privilege": monthly,
         },
     )
 

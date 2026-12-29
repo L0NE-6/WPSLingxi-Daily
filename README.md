@@ -6,7 +6,7 @@
 
 **WPS 灵犀每日签到 · CookieCloud 同步 · 双域回退 · 任务与余额双回读**
 
-> 当前版本：**v1.1.0**（2026-12-18） · 新增灵犀成长计划 growth_plan（每日专家模式对话 + 成长任务 + 连续活跃里程碑）
+> 当前版本：**v1.2.0**（2026-12-29） · 新增体验版每月免费权益（800 智点）状态查询与自动/验证码领取
 
 [简体中文](README.md) · [English](docs/README.en.md) · [繁體中文](docs/README.zh-Hant.md) · [日本語](docs/README.ja.md) · [한국어](docs/README.ko.md) · [Português (BR)](docs/README.pt-BR.md)
 
@@ -65,6 +65,7 @@ WPS 灵犀脚本从任务中心读取 `daily_check_in`，根据 `extra.check_in_
 - 主域 `lingxi.wps.cn`，遇到 401/403、`UserUnauthorized` 或主域不存在时回退 `lingxi.kdocs.cn`。
 - `task_key=daily_check_in` 任务发现。
 - `status=claimed` 回读和 `total_balance` / `balance` 余额回读。
+- 体验版每月免费权益（`POST /api/public/v1/privileges/monthly/status`，每月 800 智点）：`auto_claim` 自动领取；`manual_claim` 需极验滑块，可用 `WPSLINGXI_MONTHLY_CAPTCHA` 传入 `getValidate()` 四字段 JSON 代为提交；非体验版 403 `PermissionDenied` 记为不适用，不影响签到结论。
 - JSONL、中文摘要和可选多渠道通知。
 
 ---
@@ -136,6 +137,7 @@ CookieCloud 域名优先级为 `lingxi.wps.cn` → `wps.cn` / 其他 `wps.cn` �
 | `WPSLINGXI_COOKIECLOUD_PROFILES` | 多账号云同步 | 每行 `备注\|URL\|UUID\|密码`，密码可包含 `\|`；与单账号三变量二选一或混用。 |
 | `WPSLINGXI_JSONL` | 否 | JSONL 路径，默认 `wpslingxi_results.jsonl`。 |
 | `WPSLINGXI_NOTIFY` | 否 | `always` / `fail` / `0`。 |
+| `WPSLINGXI_MONTHLY_CAPTCHA` | 否 | 每月权益手动领取用极验 `getValidate()` 四字段 JSON（`lot_number` / `captcha_output` / `pass_token` / `gen_time`）。 |
 | `PUSHPLUS_TOKEN` / `BARK_URL` | 否 | 推送。 |
 | `SERVERCHAN_SENDKEY` | 否 | Server酱。 |
 | `WXPUSHER_APP_TOKEN` / `WXPUSHER_UID` | 否 | WxPusher。 |
@@ -333,7 +335,7 @@ WPSLingxi-Daily/
 
 ## 📦 版本与发布
 
-- 当前清单版本：`v1.1.0`，日期 `2026-12-18`。
+- 当前清单版本：`v1.2.0`，日期 `2026-12-29`。
 - 脚本版本与 `wpslingxi_daily.py` 内的 `VERSION` 保持一致。
 - 更新记录见 [CHANGELOG.md](CHANGELOG.md)，下载入口见 [Releases](https://github.com/L0NE-6/WPSLingxi-Daily/releases)。
 - Release 徽标由 GitHub 实时生成；如果页面尚未创建对应 Release，以 `CHANGELOG.md` 和仓库提交为准。

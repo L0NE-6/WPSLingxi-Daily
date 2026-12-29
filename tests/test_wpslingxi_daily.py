@@ -815,3 +815,138 @@ class OneTimeTaskTests(unittest.TestCase):
         self.assertEqual(result.credit, 400)
         self.assertEqual(fake_ws.sent[0]["event"], "user.input")
         self.assertTrue(fake_ws.closed)
+
+
+class MonthlyPrivilegeTests(unittest.TestCase):
+    def test_parse_monthly_captcha(self):
+        body = daily.parse_monthly_captcha(
+            json.dumps(
+                {
+                    "lot_number": "lot",
+                    "captcha_output": "out",
+                    "pass_token": "tok",
+                    "gen_time": "123",
+                }
+            )
+        )
+        self.assertEqual(body["captcha_type"], "geetest")
+        params = json.loads(body["captcha_params"])
+        self.assertEqual(params["lot_number"], "lot")
+        self.assertEqual(params["gen_time"], "123")
+        self.assertIsNone(daily.parse_monthly_captcha(""))
+        self.assertIsNone(daily.parse_monthly_captcha("not json"))
+        self.assertIsNone(daily.parse_monthly_captcha(json.dumps({"lot_number": "x"})))
+
+    def test_manual_claim_without_captcha_reports_gate(self):
+        session = FakeSession(
+            [
+                FakeResponse(
+                    {
+                        "result": "ok",
+                        "v7code": 0,
+                        "data": {
+                            "status": "manual_claim",
+                            "reward_amount": 800,
+                            "granted_amount": 0,
+                            "captcha": {"type": "geetest", "captcha_id": "abc"},
+                        },
+                    }
+                )
+            ]
+        )
+        out = daily.run_monthly_privileges(session, daily.PRIMARY_BASE)
+        self.assertTrue(out["visible"])
+        self.assertEqual(out["status"], "manual_claim")
+        self.assertEqual(out["reward"], 800)
+        self.assertEqual(out["claimed"], 0)
+        self.assertTrue(any("极验滑块" in note for note in out["notes"]))
+        self.assertEqual(len(session.calls), 1)
+
+    def test_manual_claim_with_captcha_env_claims(self):
+        session = FakeSession(
+            [
+                FakeResponse(
+                    {
+                        "result": "ok",
+                        "data": {"status": "manual_claim", "reward_amount": 800},
+                    }
+                ),
+                FakeResponse(
+                    {
+                        "result": "ok",
+                        "data": {"status": "granted", "granted_amount": 800},
+                    }
+                ),
+            ]
+        )
+        captcha = json.dumps(
+            {
+                "lot_number": "l",
+                "captcha_output": "o",
+                "pass_token": "t",
+                "gen_time": "1",
+            }
+        )
+        with mock.patch.dict(os.environ, {"WPSLINGXI_MONTHLY_CAPTCHA": captcha}, clear=False):
+            out = daily.run_monthly_privileges(session, daily.PRIMARY_BASE)
+        self.assertEqual(out["claimed"], 1)
+        self.assertEqual(out["granted"], 800)
+        self.assertIn("/privileges/monthly/claim", session.calls[1]["url"])
+        body = session.calls[1]["json"]
+        self.assertEqual(body["captcha_type"], "geetest")
+        self.assertIn("lot_number", body["captcha_params"])
+
+    def test_auto_claim_status_claims(self):
+        session = FakeSession(
+            [
+                FakeResponse(
+                    {
+                        "result": "ok",
+                        "data": {"status": "auto_claim", "reward_amount": 800},
+                    }
+                ),
+                FakeResponse(
+                    {
+                        "result": "ok",
+                        "data": {"status": "granted", "granted_amount": 800},
+                    }
+                ),
+            ]
+        )
+        out = daily.run_monthly_privileges(session, daily.PRIMARY_BASE)
+        self.assertEqual(out["claimed"], 1)
+        self.assertIn("/privileges/monthly/auto_claim", session.calls[1]["url"])
+
+    def test_permission_denied_is_not_applicable(self):
+        session = FakeSession(
+            [
+                FakeResponse(
+                    {
+                        "hint": "无权限",
+                        "result": "PermissionDenied",
+                        "v7code": 403000001,
+                    },
+                    status_code=403,
+                )
+            ]
+        )
+        out = daily.run_monthly_privileges(session, daily.PRIMARY_BASE)
+        self.assertFalse(out["visible"])
+        self.assertEqual(out["claimed"], 0)
+        self.assertTrue(any("不适用" in note for note in out["notes"]))
+
+    def test_unauthorized_raises_auth_error(self):
+        session = FakeSession(
+            [FakeResponse({"result": "UserUnauthorized"}, status_code=401)]
+        )
+        with self.assertRaises(daily.AuthError):
+            daily.run_monthly_privileges(session, daily.PRIMARY_BASE)
+
+    def test_network_error_is_soft(self):
+        class BoomSession:
+            def request(self, *args, **kwargs):
+                raise daily.requests.RequestException("boom")
+
+        out = daily.run_monthly_privileges(BoomSession(), daily.PRIMARY_BASE)
+        self.assertFalse(out["visible"])
+        self.assertTrue(any("跳过" in note for note in out["notes"]))

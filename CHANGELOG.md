@@ -1,5 +1,15 @@
 # Changelog
 
+## v1.2.0 - 2026-12-29
+
+- 新增体验版每月免费权益（`/api/public/v1/privileges/monthly`，每月 800 智点，独立于成长计划）：
+  - `POST /status` 查询 `status` / `reward_amount` / `granted_amount` / `captcha`；
+  - `status=auto_claim` 时 `POST /auto_claim` 自动领取；
+  - `status=manual_claim` 需极验滑块：可用 `WPSLINGXI_MONTHLY_CAPTCHA` 传入 `getValidate()` 四字段 JSON，脚本代为 `POST /claim`；
+  - 非体验版账号 403 `PermissionDenied` 记为「不适用」，网络/协议异常只记说明，不影响每日签到结论；
+  - 领取结果并入 `credit` / `message` / `detail.monthly_privilege`。
+- 新增离线测试：验证码 JSON 解析、手动/自动领取、403 不适用、401 鉴权失败、网络异常降级。
+
 ## v1.1.0 - 2026-12-18
 
 - Added 灵犀成长计划 `GET /api/public/v1/growth_plan`：`login_reward` / `tasks` claimable 领取、`daily_expert_mode` 专家模式对话、`milestones` 连续活跃里程碑（带 `period_key` 领取）。
